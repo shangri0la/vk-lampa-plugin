@@ -2548,24 +2548,32 @@ if (typeof module !== 'undefined' && module.exports) {
         var wait = Math.max(0, THROTTLE_MS - (Date.now() - lastCall));
         setTimeout(function () {
             lastCall = Date.now();
-            var killer = setTimeout(function () {
-                finishTask(task, task.fail, 'VK не отвечает (превышено время ожидания).');
-            }, REQUEST_TIMEOUT);
-            Lampa.Network.silent(task.url, function (json) {
+            var released = false;
+            var killer = null;
+            // освобождаем очередь ровно один раз: по ответу или по таймауту
+            var release = function () {
+                if (released) return;
+                released = true;
                 clearTimeout(killer);
                 queueBusy = false;
                 runQueue();
+            };
+            killer = setTimeout(function () {
+                release();
+                finishTask(task, task.fail, 'VK не отвечает (превышено время ожидания).');
+            }, REQUEST_TIMEOUT);
+            // jsonp: api.vk.com не отдаёт CORS-заголовков, поэтому обычный XHR из браузера падает
+            Lampa.Network.silent(task.url, function (json) {
+                release();
                 if (json && json.error) {
                     finishTask(task, task.fail, vkErrorMessage(json.error));
                     return;
                 }
                 finishTask(task, task.success, (json && json.response) || {});
             }, function () {
-                clearTimeout(killer);
-                queueBusy = false;
-                runQueue();
+                release();
                 finishTask(task, task.fail, 'Нет соединения с api.vk.com.');
-            });
+            }, null, { dataType: 'jsonp' });
         }, wait);
     }
 
@@ -2696,6 +2704,7 @@ if (typeof module !== 'undefined' && module.exports) {
     var playerHooked = false;
 
     function setPlayQueue(items, startIndex) {
+        if (startIndex < 0) { playQueue = []; return; }
         playQueue = items.slice(startIndex + 1).map(function (v) {
             return { owner_id: v.owner_id, id: v.id, access_key: v.access_key || '', title: v.title };
         });
@@ -2709,7 +2718,7 @@ if (typeof module !== 'undefined' && module.exports) {
             if (!autoNextEnabled() || !playQueue.length) return;
             var next = playQueue.shift();
             Lampa.Noty.show('Далее: ' + (next.title || 'следующее видео'));
-            setTimeout(function () { playVideo(next); }, 500);
+            setTimeout(function () { playVideo(next, { keepQueue: true }); }, 500);
         };
 
         var findVideoEl = function () {
@@ -2785,7 +2794,8 @@ if (typeof module !== 'undefined' && module.exports) {
             var title = video.title || item.title || 'VK Video';
             var time = opts.startOver ? 0 : resumeTime(item);
 
-            setPlayQueue([video], 0);
+            // очередь авто-next: список, из которого запущено видео (keepQueue — продолжение очереди)
+            if (!opts.keepQueue) setPlayQueue(opts.queue || [], opts.index === undefined ? -1 : opts.index);
 
             if (url) {
                 Lampa.Player.play({
@@ -3125,7 +3135,8 @@ if (typeof module !== 'undefined' && module.exports) {
         return '';
     }
 
-    function buildCard(video) {
+    // screen — экран-источник (VkScreen): его список задаёт очередь авто-next
+    function buildCard(video, screen) {
         var card = Lampa.Template.get('vk_video_card', {
             title: Lampa.Utils.shortText(video.title || 'Без названия', 60),
             duration: VKU.fmtDuration(video.duration),
@@ -3134,7 +3145,10 @@ if (typeof module !== 'undefined' && module.exports) {
         });
         var img = card.find('.video__img')[0];
         if (img) img.src = VKU.pickImage(video);
-        card.on('hover:enter', function () { playVideo(video); });
+        card.on('hover:enter', function () {
+            var list = screen ? screen.items : [];
+            playVideo(video, { queue: list, index: list.indexOf(video) });
+        });
         card.on('hover:long', function () { openCardMenu(video); });
         return card;
     }
@@ -3234,7 +3248,7 @@ if (typeof module !== 'undefined' && module.exports) {
         el.on('hover:enter', function () { self.onItem(item, el); });
         return el;
     };
-    VkScreen.prototype.cardFor = function (item) { return buildCard(item); };
+    VkScreen.prototype.cardFor = function (item) { return buildCard(item, this); };
     VkScreen.prototype.onItem = function (item) {};
     VkScreen.prototype.cacheKey = function () { return null; };
     VkScreen.prototype.sortItems = null; // 'date'|'title'|'duration' или null
